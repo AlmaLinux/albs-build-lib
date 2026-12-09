@@ -92,6 +92,44 @@ def to_mock_config_string(value):
     )
 
 
+def to_mock_config_text_block(text):
+    """
+    Converts the given multi-line text to a triple-quoted Python string
+    literal that is safe to embed into a mock configuration file.
+
+    mock executes its configuration files as Python code, so every
+    backslash and double quote is escaped: the resulting literal can't be
+    terminated early and evaluates back to exactly the given text.
+
+    Parameters
+    ----------
+    text : str
+        Text to convert.
+
+    Returns
+    -------
+    str
+        Python string literal.
+
+    Raises
+    ------
+    ValueError
+        If text isn't a string or contains a NUL character.
+    """
+    if not isinstance(text, str):
+        raise ValueError(
+            'unsupported type {0} of text block'.format(type(text))
+        )
+    if '\0' in text:
+        raise ValueError('text block must not contain NUL characters')
+    # a literal carriage return would be silently turned into a newline by
+    # the Python tokenizer, keep it as an escape sequence instead
+    escaped = (
+        text.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '\\r')
+    )
+    return '"""{0}"""'.format(escaped)
+
+
 class MockConfig():
     """
     mock configuration file generator.
@@ -650,7 +688,10 @@ class MockBindMountPluginConfig(MockPluginConfig):
         for local_path, mock_path in self.__mounts:
             out += (
                 'config_opts["plugin_conf"]["bind_mount_opts"]["dirs"].'
-                'append(("{0}", "{1}"))\n'.format(local_path, mock_path)
+                'append(({0}, {1}))\n'.format(
+                    to_mock_config_string(str(local_path)),
+                    to_mock_config_string(str(mock_path)),
+                )
             )
         return out
 
@@ -681,8 +722,9 @@ class MockChrootFile():
         str
             Embedded file configuration.
         """
-        return 'config_opts["files"]["{0}"] = """{1}"""\n'.format(
-            self.__name, self.__content
+        return 'config_opts["files"][{0}] = {1}\n'.format(
+            to_mock_config_string(self.__name),
+            to_mock_config_text_block(self.__content),
         )
 
     @property

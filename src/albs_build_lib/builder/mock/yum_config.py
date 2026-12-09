@@ -3,8 +3,17 @@ Yum section configuration of a mock configuration file.
 """
 
 
+import re
 from configparser import ConfigParser
 from io import StringIO
+
+from .mock_config import to_mock_config_text_block
+
+# characters which are allowed in a yum "exclude" option item: package names,
+# versions, epochs, architectures and shell-style glob patterns
+EXCLUDE_ITEM_RE = re.compile(r'^[A-Za-z0-9_.+*?:~^\[\]-]+$')
+# yum repository (section) names must not contain configparser markup
+SECTION_NAME_RE = re.compile(r'^[^\[\]\s]+$')
 
 
 class BaseYumConfig():
@@ -12,6 +21,10 @@ class BaseYumConfig():
 
     @staticmethod
     def render_config_section(section, options):
+        if not isinstance(section, str) or not SECTION_NAME_RE.match(section):
+            raise ValueError(
+                'invalid yum repository section name {0!r}'.format(section)
+            )
         cfg = ConfigParser()
         cfg.add_section(section)
         for key, value in sorted(options.items()):
@@ -29,10 +42,19 @@ class BaseYumConfig():
             elif key in ('debuglevel', 'retries'):
                 cfg.set(section, key, str(value))
             elif key == 'syslog_device':
-                cfg.set(section, key, value.strip())
+                cfg.set(
+                    section,
+                    key,
+                    BaseYumConfig.check_single_line(key, value).strip(),
+                )
             elif key == 'baseurl':
                 if isinstance(value, (list, tuple)):
-                    value = "\n        ".join(value)
+                    value = "\n        ".join(
+                        BaseYumConfig.check_single_line(key, url).strip()
+                        for url in value
+                    )
+                else:
+                    value = BaseYumConfig.check_single_line(key, value)
                 cfg.set(section, key, value.strip())
             elif key == 'failovermethod':
                 if value not in ('roundrobin', 'priority'):
@@ -44,7 +66,9 @@ class BaseYumConfig():
                 cfg.set(
                     section,
                     key,
-                    BaseYumConfig.trim_non_empty_string(key, value),
+                    BaseYumConfig.check_single_line(
+                        key, BaseYumConfig.trim_non_empty_string(key, value)
+                    ),
                 )
         fd = StringIO()
         cfg.write(fd)
@@ -94,6 +118,79 @@ class BaseYumConfig():
         if not isinstance(value, str) or not value.strip():
             raise ValueError('{0} must be a non-empty string'.format(key))
         return value
+
+    @staticmethod
+    def check_single_line(key, value):
+        """
+        Verifies that given value is a string without line breaks or other
+        control characters, so it can't inject additional options or
+        sections into the generated configuration.
+
+        Parameters
+        ----------
+        key : str
+            An attribute name to provide an informative error description.
+        value : str
+            A string value for checking.
+
+        Returns
+        -------
+        str
+            The same value.
+
+        Raises
+        ------
+        ValueError
+            If value is not a string or it contains control characters.
+        """
+        if not isinstance(value, str):
+            raise ValueError('{0} must be a string'.format(key))
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError(
+                '{0} must not contain line breaks or control '
+                'characters'.format(key)
+            )
+        return value
+
+    @staticmethod
+    def normalize_exclude(value):
+        """
+        Validates a yum "exclude" option value and converts it to a
+        whitespace separated string.
+
+        Parameters
+        ----------
+        value : str or list or tuple
+            Package names or glob patterns to exclude, either as a
+            whitespace (or comma) separated string or as a list.
+
+        Returns
+        -------
+        str
+            Whitespace separated list of package patterns.
+
+        Raises
+        ------
+        ValueError
+            If any item contains characters which aren't allowed in a package
+            name glob pattern.
+        """
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, (list, tuple)):
+            raise ValueError('exclude must be a string or a list')
+        items = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError('exclude items must be strings')
+            BaseYumConfig.check_single_line('exclude', item)
+            items.extend(item.replace(',', ' ').split())
+        for item in items:
+            if not EXCLUDE_ITEM_RE.match(item):
+                raise ValueError(
+                    'invalid exclude package pattern {0!r}'.format(item)
+                )
+        return ' '.join(items)
 
 
 class YumConfig(BaseYumConfig):
@@ -175,6 +272,14 @@ class YumConfig(BaseYumConfig):
             for (k, v) in iter(list(locals().items()))
             if k not in ('self', 'repositories') and v is not None
         }
+        if 'exclude' in self.__data:
+            exclude = self.normalize_exclude(self.__data['exclude'])
+            if exclude:
+                self.__data['exclude'] = exclude
+            else:
+                del self.__data['exclude']
+        # validate options early, before the configuration is rendered
+        self.render_config_section('main', self.__data)
         self.__repos = {}
         if repositories:
             for repo in repositories:
@@ -206,12 +311,22 @@ class YumConfig(BaseYumConfig):
         self.__repos[repo.name] = repo
 
     def render_config(self):
-        out = 'config_opts["yum.conf"] = """\n'
-        out += self.render_config_section('main', self.__data)
-        for repo_name, repo in sorted(self.__repos.items()):
-            out += repo.render_config()
-        out += '"""\n'
-        return out
+        """
+        Generates the yum.conf mock configuration option.
+
+        Returns
+        -------
+        str
+            ``config_opts["yum.conf"]`` definition, the yum configuration is
+            rendered as an escaped Python string literal since mock executes
+            its configuration files as Python code.
+        """
+        yum_conf = '\n' + self.render_config_section('main', self.__data)
+        for _, repo in sorted(self.__repos.items()):
+            yum_conf += repo.render_config()
+        return 'config_opts["yum.conf"] = {0}\n'.format(
+            to_mock_config_text_block(yum_conf)
+        )
 
 
 # TODO: Make sure that there is no conflicts
@@ -275,6 +390,12 @@ class YumRepositoryConfig(BaseYumConfig):
             for (k, v) in locals().items()
             if k != 'self' and v is not None
         }
+        if 'exclude' in self.__data:
+            exclude = self.normalize_exclude(self.__data['exclude'])
+            if exclude:
+                self.__data['exclude'] = exclude
+            else:
+                del self.__data['exclude']
 
     def render_config(self):
         """
